@@ -1,48 +1,20 @@
 #!/usr/bin/env node
 // Fetch a webpage and extract its text content, with an SSRF guard and pagination.
 // JS port of the fetch_content tool from duckduckgo-mcp-server.
+//
+// Works both as a CLI (when executed directly) and as a library (when imported):
+// exports `fetchContent()` and `formatContent()`.
 
 import * as dns from "node:dns/promises";
 import { BlockList } from "node:net";
-import { decodeEntities, stripTags } from "./lib.js";
+import { pathToFileURL } from "node:url";
+import { decodeEntities, stripTags, requestSignal, withCause } from "./lib.js";
 
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const ALLOW_PRIVATE = ["1", "true", "yes", "on"].includes(
 	(process.env.DDG_ALLOW_PRIVATE_URLS ?? "").trim().toLowerCase()
 );
-
-// --- CLI args ---
-const args = process.argv.slice(2);
-
-function takeValue(flag) {
-	const i = args.indexOf(flag);
-	if (i === -1) return undefined;
-	const next = i + 1 < args.length ? args[i + 1] : undefined;
-	const value = next !== undefined && !next.startsWith("-") ? next : undefined;
-	args.splice(i, value !== undefined ? 2 : 1);
-	return value;
-}
-
-const url = args.find((a) => !a.startsWith("-"));
-const startIndex = parseInt(takeValue("--start") ?? "0", 10) || 0;
-const maxLength = parseInt(takeValue("--max") ?? "8000", 10) || 8000;
-
-if (!url) {
-	console.log(`Usage: content.js <url> [--start <offset>] [--max <chars>]
-
-Options:
-  --start <offset>   Character offset for pagination (default: 0)
-  --max <chars>      Max characters to return (default: 8000)
-
-Environment:
-  DDG_ALLOW_PRIVATE_URLS=1   Allow fetching private/internal URLs (SSRF guard off)
-
-Examples:
-  ./scripts/content.js https://example.com/article
-  ./scripts/content.js https://example.com/long-post --start 8000`);
-	process.exit(1);
-}
 
 // --- SSRF guard: only public http(s) targets, validated on every redirect hop ---
 
@@ -90,10 +62,10 @@ async function validatePublicUrl(target) {
 
 // --- Fetch with manual redirects so the SSRF guard runs on each hop ---
 
-async function fetchPage(target) {
+async function fetchPage(target, allowPrivate, signal) {
 	let current = target;
 	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-		if (!ALLOW_PRIVATE) await validatePublicUrl(current);
+		if (!allowPrivate) await validatePublicUrl(current);
 		let response;
 		try {
 			response = await fetch(current, {
@@ -104,14 +76,13 @@ async function fetchPage(target) {
 					Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 					"Accept-Language": "en-US,en;q=0.9",
 				},
-				signal: AbortSignal.timeout(30000),
+				signal: requestSignal(signal),
 			});
 		} catch (err) {
 			if (err.name === "TimeoutError" || /timeout/i.test(err.message)) {
 				throw new Error(`request timed out for ${current}`);
 			}
-			const cause = err.cause?.message ? `: ${err.cause.message}` : "";
-			throw new Error(`could not fetch ${current} (${err.message}${cause})`);
+			throw new Error(`could not fetch ${current} (${withCause(err)})`);
 		}
 		const location = response.headers.get("location");
 		if (REDIRECT_STATUSES.has(response.status) && location) {
@@ -121,7 +92,7 @@ async function fetchPage(target) {
 		if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
 		const contentType = response.headers.get("content-type") ?? "";
 		const buf = Buffer.from(await response.arrayBuffer());
-		return { body: decodeBody(buf, contentType, true), contentType };
+		return { body: decodeBody(buf, contentType, true), contentType, url: current };
 	}
 	throw new Error(`too many redirects (>${MAX_REDIRECTS})`);
 }
@@ -174,15 +145,26 @@ function extractText(html) {
 	return { title, text };
 }
 
-try {
-	new URL(url);
-} catch {
-	console.error(`Error: invalid URL '${url}' — include the scheme, e.g. https://${url}`);
-	process.exit(1);
-}
+// --- Library API ---
 
-try {
-	const { body, contentType } = await fetchPage(url);
+/**
+ * Fetch a public http(s) URL and extract its readable text. Returns the full `text`
+ * plus the requested `chunk` (from `start`, up to `maxLength` characters) and the
+ * pagination info `total`, `truncated` and `next` (the offset for the next call).
+ * `signal` (optional) aborts the request. Failures are thrown as `Error`.
+ */
+export async function fetchContent(
+	url,
+	{ start = 0, maxLength = 8000, allowPrivate = ALLOW_PRIVATE, signal } = {}
+) {
+	try {
+		new URL(url);
+	} catch {
+		throw new Error(`invalid URL '${url}' — include the scheme, e.g. https://${url}`);
+	}
+	if (!(start >= 0) || !(maxLength >= 1)) throw new Error("start must be 0 or more and maxLength 1 or more");
+
+	const { body, contentType, url: finalUrl } = await fetchPage(url, allowPrivate, signal);
 	const kind = classifyContentType(contentType);
 	if (kind === "binary") {
 		throw new Error(
@@ -191,21 +173,75 @@ try {
 	}
 	const { title, text } =
 		kind === "html" ? extractText(body) : { title: "", text: body.replace(/\s+/g, " ").trim() };
-	const total = text.length;
-	let chunk = text.slice(startIndex, startIndex + maxLength);
-	const truncated = startIndex + maxLength < total;
+	return {
+		url: finalUrl,
+		title,
+		text,
+		start,
+		maxLength,
+		chunk: text.slice(start, start + maxLength),
+		total: text.length,
+		truncated: start + maxLength < text.length,
+		next: start + maxLength,
+	};
+}
 
-	if (title) console.log(`Title: ${title}\n`);
-	console.log(chunk);
-	let footer = `\n---\n[Content info: Showing characters ${startIndex}-${startIndex + chunk.length} of ${total} total`;
-	if (truncated) footer += `. Use --start ${startIndex + maxLength} to see more`;
-	console.log(footer + "]");
-} catch (err) {
-	console.error(`Error: ${err.message}`);
-	if (!ALLOW_PRIVATE && /refusing to fetch|loopback|non-public/.test(err.message)) {
-		console.error(
-			"This script blocks requests to private/internal addresses to prevent SSRF. For trusted local use, set DDG_ALLOW_PRIVATE_URLS=1."
-		);
+/** Format a page as its title, text chunk and the `[Content info]` footer.
+ * `nextHint` is appended to the footer when the page has more content. */
+export function formatContent({ title, chunk, start, total, truncated }, nextHint) {
+	const head = title ? `Title: ${title}\n\n` : "";
+	const footer = `\n\n---\n[Content info: Showing characters ${start}-${start + chunk.length} of ${total} total${truncated ? `. ${nextHint}` : ""}]`;
+	return head + chunk + footer;
+}
+
+// --- CLI ---
+
+async function main() {
+	const args = process.argv.slice(2);
+
+	function takeValue(flag) {
+		const i = args.indexOf(flag);
+		if (i === -1) return undefined;
+		const next = i + 1 < args.length ? args[i + 1] : undefined;
+		const value = next !== undefined && !next.startsWith("-") ? next : undefined;
+		args.splice(i, value !== undefined ? 2 : 1);
+		return value;
 	}
-	process.exit(1);
+
+	const url = args.find((a) => !a.startsWith("-"));
+	const start = parseInt(takeValue("--start") ?? "0", 10) || 0;
+	const maxLength = parseInt(takeValue("--max") ?? "8000", 10) || 8000;
+
+	if (!url) {
+		console.log(`Usage: content.js <url> [--start <offset>] [--max <chars>]
+
+Options:
+  --start <offset>   Character offset for pagination (default: 0)
+  --max <chars>      Max characters to return (default: 8000)
+
+Environment:
+  DDG_ALLOW_PRIVATE_URLS=1   Allow fetching private/internal URLs (SSRF guard off)
+
+Examples:
+  ./scripts/content.js https://example.com/article
+  ./scripts/content.js https://example.com/long-post --start 8000`);
+		process.exit(1);
+	}
+
+	try {
+		const page = await fetchContent(url, { start, maxLength });
+		console.log(formatContent(page, `Use --start ${page.next} to see more`));
+	} catch (err) {
+		console.error(`Error: ${err.message}`);
+		if (!ALLOW_PRIVATE && /refusing to fetch|loopback|non-public/.test(err.message)) {
+			console.error(
+				"This script blocks requests to private/internal addresses to prevent SSRF. For trusted local use, set DDG_ALLOW_PRIVATE_URLS=1."
+			);
+		}
+		process.exit(1);
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	await main();
 }
