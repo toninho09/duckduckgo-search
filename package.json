@@ -1,9 +1,10 @@
 {
 	"name": "@toninho09/duckduckgo-search",
-	"version": "1.0.2",
-	"description": "Pi coding agent skill: web search and webpage content extraction via DuckDuckGo — no API key, zero dependencies.",
+	"version": "2.0.0",
+	"description": "Pi coding agent tools for web search and webpage content extraction via DuckDuckGo — no API key, zero dependencies. Optional script-based skill included.",
 	"keywords": [
 		"pi-package",
+		"pi-extension",
 		"pi-skill",
 		"duckduckgo",
 		"search",
@@ -23,13 +24,14 @@
 		"node": ">=18"
 	},
 	"files": [
+		"extensions",
 		"skills",
 		"README.md",
 		"LICENSE"
 	],
 	"pi": {
-		"skills": [
-			"./skills"
+		"extensions": [
+			"./extensions/index.js"
 		]
 	}
 }

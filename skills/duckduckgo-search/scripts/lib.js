@@ -1,4 +1,4 @@
-// Shared dependency-free HTML helpers.
+// Shared dependency-free helpers (HTML text, HTTP requests).
 
 const NAMED_ENTITIES = {
 	amp: "&",
@@ -46,4 +46,17 @@ export function decodeEntities(str) {
  * terminate the tag, so hidden metadata blocks don't leak into the text. */
 export function stripTags(str) {
 	return str.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ");
+}
+
+/** Build the abort signal for one HTTP request: a hard timeout, combined with the
+ * caller's signal when there is one. `AbortSignal.any` needs Node 20.3, so it is
+ * only touched on the tool path; the CLI scripts pass no signal. */
+export function requestSignal(signal, ms = 30000) {
+	const timeout = AbortSignal.timeout(ms);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/** Error message with the underlying cause appended, e.g. "fetch failed: connect ECONNREFUSED". */
+export function withCause(err) {
+	return err.cause?.message ? `${err.message}: ${err.cause.message}` : err.message;
 }
